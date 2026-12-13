@@ -110,6 +110,8 @@ body{background:#000;color:#fff;font-family:'Cairo',sans-serif;overflow:hidden;m
   </div>
   <form id="quickTextForm" onsubmit="handleTextSubmit(event)" class="hidden w-full max-w-md flex items-center gap-2">
     <input id="quickTextInput" type="text" placeholder="مثال: يا جولو تقدم..." class="flex-1 bg-zinc-900 border border-zinc-700 rounded-full px-4 py-2.5 text-sm text-white focus:outline-none focus:border-cyan-500">
+    <button type="button" id="transcribeBtn" onclick="transcribeToText()" aria-label="تحويل الكلام إلى نص" title="تحويل الكلام إلى نص" class="w-10 h-10 shrink-0 rounded-full bg-zinc-900 border border-zinc-700 text-cyan-300">🎙️</button>
+    <button type="button" onclick="speakTypedText()" aria-label="تحويل النص إلى كلام مسموع" title="تحويل النص إلى كلام مسموع" class="w-10 h-10 shrink-0 rounded-full bg-zinc-900 border border-zinc-700 text-cyan-300">🔊</button>
     <button type="submit" class="px-4 py-2.5 rounded-full bg-cyan-600 text-white text-sm font-bold">إرسال</button>
   </form>
 </footer>
@@ -215,6 +217,8 @@ const state = {
   expression: 'idle',
   wantListening: false,   // هل المستخدم شغّل الاستماع
   isListening: false,
+  transcribing: false,
+  transcriptionPending: false,
   speaking: false,
   speakId: 0,           // رقم كل رد، عشان رد قديم ما يقطعش رد جديد
   keepSubtitle: false,  // الرد الأخير يفضل ظاهر على الشاشة
@@ -781,14 +785,31 @@ function initSpeechRecognition() {
 
   recognition.onstart = () => {
     state.isListening = true;
-    $('micBtn').classList.add('mic-on');
+    $(state.transcribing ? 'transcribeBtn' : 'micBtn').classList.add('mic-on');
     if (!state.speaking && (state.expression === 'idle')) setExpression('listening');
-    if (state.expression === 'listening' && !state.keepSubtitle) $('subtitleText').textContent = i18n[state.lang].listening;
+    if (state.expression === 'listening' && !state.keepSubtitle) {
+      $('subtitleText').textContent = state.transcribing ? 'أستمع لتحويل الكلام إلى نص...' : i18n[state.lang].listening;
+    }
   };
 
   recognition.onresult = (event) => {
     for (let i = event.resultIndex; i < event.results.length; i++) {
       if (!event.results[i].isFinal) continue;
+      if (state.transcribing) {
+        const spokenText = event.results[i][0].transcript.trim();
+        if (!spokenText) continue;
+        const input = $('quickTextInput');
+        input.value = [input.value.trim(), spokenText].filter(Boolean).join(' ');
+        $('quickTextForm').classList.remove('hidden');
+        $('subtitleText').textContent = `"${spokenText}"`;
+        state.keepSubtitle = false;
+        state.transcribing = false;
+        state.transcriptionPending = false;
+        recognition.continuous = true;
+        recognition.stop();
+        showToast('تم تحويل الكلام إلى نص');
+        break;
+      }
       // نجرب البدائل: لو أي بديل فيه كلمة النداء نستخدمه
       let best = event.results[i][0].transcript;
       for (let a = 0; a < event.results[i].length; a++) {
@@ -800,6 +821,13 @@ function initSpeechRecognition() {
   };
 
   recognition.onerror = (e) => {
+    if (state.transcribing) {
+      state.transcribing = false;
+      state.transcriptionPending = false;
+      recognition.continuous = true;
+      $('transcribeBtn').classList.remove('mic-on');
+      showToast('تعذر تحويل الكلام، تحقق من إذن المايك وحاول مرة أخرى');
+    }
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
       state.wantListening = false;
       showToast('اسمح للمتصفح باستخدام المايك');
@@ -809,9 +837,46 @@ function initSpeechRecognition() {
   recognition.onend = () => {
     state.isListening = false;
     if (state.expression === 'listening') setExpression('idle');
+    $('transcribeBtn').classList.remove('mic-on');
     if (!state.wantListening) $('micBtn').classList.remove('mic-on');
+    if (state.transcribing && state.transcriptionPending) {
+      startSpeechTranscription();
+      return;
+    }
+    if (state.transcribing) {
+      state.transcribing = false;
+      recognition.continuous = true;
+      showToast('لم يتم التقاط كلام، حاول مرة أخرى');
+    }
     resumeListening();
   };
+}
+
+function startSpeechTranscription() {
+  state.transcriptionPending = false;
+  recognition.continuous = false;
+  recognition.lang = state.lang === 'ar' ? 'ar-EG' : 'en-US';
+  try {
+    recognition.start();
+  } catch (e) {
+    state.transcribing = false;
+    recognition.continuous = true;
+    $('transcribeBtn').classList.remove('mic-on');
+    showToast('تعذر بدء الاستماع، حاول مرة أخرى');
+  }
+}
+
+function transcribeToText() {
+  if (!recognition) {
+    showToast('المتصفح لا يدعم تحويل الكلام إلى نص، جرّب Chrome');
+    return;
+  }
+  $('quickTextForm').classList.remove('hidden');
+  state.wantListening = false;
+  state.transcribing = true;
+  state.transcriptionPending = true;
+  if (state.isListening) recognition.stop();
+  else startSpeechTranscription();
 }
 
 function resumeListening() {
@@ -854,6 +919,17 @@ function handleTextSubmit(e) {
   if (!text) return;
   input.value = '';
   processUserInput(text, false); // الكتابة لا تحتاج نداء
+}
+
+function speakTypedText() {
+  const text = $('quickTextInput').value.trim();
+  if (!text) {
+    showToast('اكتب النص أولاً ثم اضغط زر الصوت');
+    $('quickTextInput').focus();
+    return;
+  }
+  unlockSpeech();
+  speakReply(text);
 }
 
 // ================= الكاميرا =================
