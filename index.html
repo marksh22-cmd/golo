@@ -110,8 +110,6 @@ body{background:#000;color:#fff;font-family:'Cairo',sans-serif;overflow:hidden;m
   </div>
   <form id="quickTextForm" onsubmit="handleTextSubmit(event)" class="hidden w-full max-w-md flex items-center gap-2">
     <input id="quickTextInput" type="text" placeholder="مثال: يا جولو تقدم..." class="flex-1 bg-zinc-900 border border-zinc-700 rounded-full px-4 py-2.5 text-sm text-white focus:outline-none focus:border-cyan-500">
-    <button type="button" id="transcribeBtn" onclick="transcribeToText()" aria-label="تحويل الكلام إلى نص" title="تحويل الكلام إلى نص" class="w-10 h-10 shrink-0 rounded-full bg-zinc-900 border border-zinc-700 text-cyan-300">🎙️</button>
-    <button type="button" onclick="speakTypedText()" aria-label="تحويل النص إلى كلام مسموع" title="تحويل النص إلى كلام مسموع" class="w-10 h-10 shrink-0 rounded-full bg-zinc-900 border border-zinc-700 text-cyan-300">🔊</button>
     <button type="submit" class="px-4 py-2.5 rounded-full bg-cyan-600 text-white text-sm font-bold">إرسال</button>
   </form>
 </footer>
@@ -201,24 +199,15 @@ const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_CHAT_MODEL = 'openai/gpt-oss-120b';   // الكلام والأسئلة
 const GROQ_VISION_MODEL = 'qwen/qwen3.8-27b';    // الكاميرا (بيفهم الصور)
 const MAX_CHAT_HISTORY = 6;
-const MAX_VISION_MEMORY = 5;  // آخر كام حاجة جولو شافها بالكاميرا يفتكرها
 const AFTER_SPEAK_MS = 1500;  // بعد ما جولو يخلص كلام، يستنى قد إيه قبل ما يسمع تاني
 const MAX_LOG_LINES = 40;
 const AWAKE_MS = 8000; // بعد ما تنادي جولو، يسمع أوامرك التالية 8 ثواني بدون نداء
-
-// ذاكرة الصور: اللي جولو شافه بتتحفظ على الموبايل
-function loadVisionMemory() {
-  try { return JSON.parse(localStorage.getItem('golo_vision_memory') || '[]'); }
-  catch (e) { return []; }
-}
 
 const state = {
   lang: 'ar',
   expression: 'idle',
   wantListening: false,   // هل المستخدم شغّل الاستماع
   isListening: false,
-  transcribing: false,
-  transcriptionPending: false,
   speaking: false,
   speakId: 0,           // رقم كل رد، عشان رد قديم ما يقطعش رد جديد
   keepSubtitle: false,  // الرد الأخير يفضل ظاهر على الشاشة
@@ -231,8 +220,7 @@ const state = {
   isConnected: false,
   chatHistory: [],
   speakInterval: null,
-  cameraStream: null,
-  visionMemory: loadVisionMemory()   // اللي جولو شافه بالكاميرا
+  cameraStream: null
 };
 
 const i18n = {
@@ -498,11 +486,7 @@ async function processUserInput(rawText, fromVoice) {
 
   const direct = parseDirectCommand(commandText);
   if (direct) {
-    if (direct === 'VISION') {
-      // الكلام اللي غير كلمة "شوف" هو طلبك من الصورة (مثلاً: شوف ووصف بالتفصيل)
-      captureAndAnalyzeVision(commandText.split(' ').filter(w => !VISION_WORDS.includes(w)).join(' '));
-      return;
-    }
+    if (direct === 'VISION') { captureAndAnalyzeVision(); return; }
     if (direct.startsWith('EXPR:')) { showExpr(direct.slice(5)); return; }
     sendRobotCommand(direct);
     const names = { 'CMD:FORWARD': 'أتقدم', 'CMD:BACKWARD': 'أرجع', 'CMD:LEFT': 'يسار', 'CMD:RIGHT': 'يمين', 'CMD:STOP': 'توقفت', 'SERVO:WAVE': 'مرحباً!', 'SERVO:NOD': 'حاضر', 'SERVO:CENTER': 'تم' };
@@ -541,16 +525,10 @@ async function askAI(userText) {
   setExpression('thinking');
   $('subtitleText').textContent = i18n[state.lang].thinking;
 
-  // اللي جولو شافه بالكاميرا قبل كده: بيتحط في الـ prompt عشان يفتكره
-  const seen = state.visionMemory.length
-    ? '\nThings you saw through your camera earlier (this is your own memory; use it when the user asks about what you saw):\n' + state.visionMemory.map(m => `- (${m.time}) ${m.text}`).join('\n')
-    : '';
-
   const systemPrompt = `Your name is Golo (جولو / غولو). Your creator is Jovan Marko (جوفان ماركو).
-Answer in ${state.lang === 'ar' ? 'Arabic' : 'English'}, friendly and simple, suitable for a 13-year-old student.
-Match the length of your answer to the request: for a simple or casual question, reply in one short sentence; for a request to explain a topic (like a science lesson), give a complete, well-organized explanation as long as needed.
+Answer in ${state.lang === 'ar' ? 'Arabic' : 'English'}, in 1-2 short sentences, friendly and simple, suitable for a 13-year-old student.
 Do not use emojis or markdown.
-If the user asks you to move or act, append exactly one tag at the end: [CMD:FORWARD], [CMD:BACKWARD], [CMD:LEFT], [CMD:RIGHT], [CMD:STOP], [SERVO:WAVE], [SERVO:NOD], [SERVO:CENTER].${seen}`;
+If the user asks you to move or act, append exactly one tag at the end: [CMD:FORWARD], [CMD:BACKWARD], [CMD:LEFT], [CMD:RIGHT], [CMD:STOP], [SERVO:WAVE], [SERVO:NOD], [SERVO:CENTER].`;
 
   state.chatHistory.push({ role: 'user', content: userText });
   trimHistory(MAX_CHAT_HISTORY);
@@ -646,7 +624,7 @@ function speakReply(text) {
 
 // ================= صوت عربي من Groq (لو الجهاز مفيهوش صوت عربي) =================
 const GROQ_TTS_URL = 'https://api.groq.com/openai/v1/audio/speech';
-const GROQ_TTS_MODEL = 'canopylabs/orpheus-arabic-Egypt';  // لهجة مصرية عامية، موديل تجريبي (preview)
+const GROQ_TTS_MODEL = 'canopylabs/orpheus-arabic-saudi';  // لهجة سعودية، موديل تجريبي (preview)
 let groqVoice = 'fahad';   // الأصوات: Abdullah, Fahad, Sultan, Lulwa, Noura, Aisha
 let currentAudio = null;
 let voicesReady = null;
@@ -785,31 +763,14 @@ function initSpeechRecognition() {
 
   recognition.onstart = () => {
     state.isListening = true;
-    $(state.transcribing ? 'transcribeBtn' : 'micBtn').classList.add('mic-on');
+    $('micBtn').classList.add('mic-on');
     if (!state.speaking && (state.expression === 'idle')) setExpression('listening');
-    if (state.expression === 'listening' && !state.keepSubtitle) {
-      $('subtitleText').textContent = state.transcribing ? 'أستمع لتحويل الكلام إلى نص...' : i18n[state.lang].listening;
-    }
+    if (state.expression === 'listening' && !state.keepSubtitle) $('subtitleText').textContent = i18n[state.lang].listening;
   };
 
   recognition.onresult = (event) => {
     for (let i = event.resultIndex; i < event.results.length; i++) {
       if (!event.results[i].isFinal) continue;
-      if (state.transcribing) {
-        const spokenText = event.results[i][0].transcript.trim();
-        if (!spokenText) continue;
-        const input = $('quickTextInput');
-        input.value = [input.value.trim(), spokenText].filter(Boolean).join(' ');
-        $('quickTextForm').classList.remove('hidden');
-        $('subtitleText').textContent = `"${spokenText}"`;
-        state.keepSubtitle = false;
-        state.transcribing = false;
-        state.transcriptionPending = false;
-        recognition.continuous = true;
-        recognition.stop();
-        showToast('تم تحويل الكلام إلى نص');
-        break;
-      }
       // نجرب البدائل: لو أي بديل فيه كلمة النداء نستخدمه
       let best = event.results[i][0].transcript;
       for (let a = 0; a < event.results[i].length; a++) {
@@ -821,13 +782,6 @@ function initSpeechRecognition() {
   };
 
   recognition.onerror = (e) => {
-    if (state.transcribing) {
-      state.transcribing = false;
-      state.transcriptionPending = false;
-      recognition.continuous = true;
-      $('transcribeBtn').classList.remove('mic-on');
-      showToast('تعذر تحويل الكلام، تحقق من إذن المايك وحاول مرة أخرى');
-    }
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
       state.wantListening = false;
       showToast('اسمح للمتصفح باستخدام المايك');
@@ -837,46 +791,9 @@ function initSpeechRecognition() {
   recognition.onend = () => {
     state.isListening = false;
     if (state.expression === 'listening') setExpression('idle');
-    $('transcribeBtn').classList.remove('mic-on');
     if (!state.wantListening) $('micBtn').classList.remove('mic-on');
-    if (state.transcribing && state.transcriptionPending) {
-      startSpeechTranscription();
-      return;
-    }
-    if (state.transcribing) {
-      state.transcribing = false;
-      recognition.continuous = true;
-      showToast('لم يتم التقاط كلام، حاول مرة أخرى');
-    }
     resumeListening();
   };
-}
-
-function startSpeechTranscription() {
-  state.transcriptionPending = false;
-  recognition.continuous = false;
-  recognition.lang = state.lang === 'ar' ? 'ar-EG' : 'en-US';
-  try {
-    recognition.start();
-  } catch (e) {
-    state.transcribing = false;
-    recognition.continuous = true;
-    $('transcribeBtn').classList.remove('mic-on');
-    showToast('تعذر بدء الاستماع، حاول مرة أخرى');
-  }
-}
-
-function transcribeToText() {
-  if (!recognition) {
-    showToast('المتصفح لا يدعم تحويل الكلام إلى نص، جرّب Chrome');
-    return;
-  }
-  $('quickTextForm').classList.remove('hidden');
-  state.wantListening = false;
-  state.transcribing = true;
-  state.transcriptionPending = true;
-  if (state.isListening) recognition.stop();
-  else startSpeechTranscription();
 }
 
 function resumeListening() {
@@ -921,17 +838,6 @@ function handleTextSubmit(e) {
   processUserInput(text, false); // الكتابة لا تحتاج نداء
 }
 
-function speakTypedText() {
-  const text = $('quickTextInput').value.trim();
-  if (!text) {
-    showToast('اكتب النص أولاً ثم اضغط زر الصوت');
-    $('quickTextInput').focus();
-    return;
-  }
-  unlockSpeech();
-  speakReply(text);
-}
-
 // ================= الكاميرا =================
 async function ensureCamera() {
   const video = $('cameraVideo');
@@ -947,15 +853,7 @@ async function ensureCamera() {
   } catch (err) { showToast('اسمح للمتصفح باستخدام الكاميرا'); return null; }
 }
 
-// يحفظ اللي جولو شافه (آخر MAX_VISION_MEMORY حاجات) على الموبايل
-function saveVisionMemory(text) {
-  state.visionMemory.push({ time: new Date().toLocaleString('en-GB', { hour12: false }), text });
-  state.visionMemory = state.visionMemory.slice(-MAX_VISION_MEMORY);
-  try { localStorage.setItem('golo_vision_memory', JSON.stringify(state.visionMemory)); } catch (e) {}
-}
-
-// request = طلبك من الصورة (فاضي لو ضغطت زرار الكاميرا)
-async function captureAndAnalyzeVision(request = '') {
+async function captureAndAnalyzeVision() {
   if (!state.apiKey) { showToast('أضف مفتاح Groq أولاً'); return; }
   const video = await ensureCamera();
   if (!video) return;
@@ -969,14 +867,10 @@ async function captureAndAnalyzeVision(request = '') {
   setExpression('thinking');
   $('subtitleText').textContent = 'جولو يفحص الصورة...';
   try {
-    const task = request
-      ? `طلب المستخدم: "${request}". أجب عن طلبه بالاعتماد على الصورة.`
-      : 'صف ما ترى أمامك: الأشياء والأشخاص والألوان والمكان، وقدّر المسافة التقريبية.';
     const reply = await callGroq([{ role: 'user', content: [
-      { type: 'text', text: 'أنت الروبوت جولو وهذه صورة من كاميرتك. ' + task + ' اجعل طول الجواب على قدر الطلب: من 4 إلى 7 جمل بالعربية، وكلما طلب المستخدم تفصيلاً أكثر زدت عدد الجمل. لا تستخدم رموزاً تعبيرية ولا تنسيقاً.' },
+      { type: 'text', text: 'أنت الروبوت جولو. اذكر بجملة أو جملتين بالعربية ماذا ترى أمامك، وهل يوجد شخص، وقدّر المسافة التقريبية.' },
       { type: 'image_url', image_url: { url: imageUrl } }
     ] }], GROQ_VISION_MODEL);
-    if (reply) saveVisionMemory(reply);   // جولو يفتكر اللي شافه
     speakReply(reply || 'لم أستطع تمييز المشهد.');
   } catch (e) {
     setExpression('confused');
